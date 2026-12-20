@@ -209,5 +209,136 @@ class ExplainIntersectCliTests(unittest.TestCase):
         self.assertEqual(none.returncode, 3)
 
 
+class FieldJumpingTests(unittest.TestCase):
+    """Day-2 engine: month->day->hour->minute jumping, not minute stepping."""
+
+    def test_dense_and_impossible_are_fast(self):
+        import time
+        t0 = time.time()
+        hits = next_n("* * * * *", dt(2026, 1, 1), 200)
+        self.assertEqual(hits[-1], dt(2026, 1, 1, 3, 20))
+        self.assertIsNone(next_after("0 0 31 2 *", dt(2026, 1, 1)))
+        self.assertEqual(next_after("0 0 29 2 *", dt(2096, 3, 1)), dt(2104, 2, 29))
+        # Old day-stepping engine needed ~4.8 s for next_n(50) dense alone.
+        self.assertLess(time.time() - t0, 2.0)
+
+    def test_prev_named_edges(self):
+        self.assertEqual(prev_before("0 0 L * *", dt(2026, 3, 1)), dt(2026, 2, 28))
+        self.assertEqual(prev_before("0 0 31 * *", dt(2026, 3, 1)), dt(2026, 1, 31))
+        self.assertEqual(prev_before("0 0 1W * *", dt(2026, 8, 10)), dt(2026, 8, 3))
+        self.assertEqual(prev_before("0 0 * * MON#5", dt(2026, 4, 1)), dt(2026, 3, 30))
+        self.assertEqual(prev_before("0 0 * * 5L", dt(2026, 3, 1)), dt(2026, 2, 27))
+        # DOM/DOW OR backwards: 13th OR Friday, Jan 2026.
+        self.assertEqual(prev_before("0 0 13 * FRI", dt(2026, 1, 14)), dt(2026, 1, 13))
+        self.assertEqual(prev_before("0 0 13 * FRI", dt(2026, 1, 13)), dt(2026, 1, 9))
+        # Leap century backwards: 2100 is not a leap year.
+        self.assertEqual(prev_before("0 0 29 2 *", dt(2100, 3, 1)), dt(2096, 2, 29))
+        self.assertEqual(prev_before("0 0 29 2 *", dt(2028, 2, 29)), dt(2024, 2, 29))
+
+    def test_unknown_policies_rejected_upfront(self):
+        # Even with no DST anywhere near, a bogus policy is an error,
+        # not silently ignored.
+        with self.assertRaises(CronError):
+            next_after("0 12 * * *", dt(2026, 1, 1), gap="bogus")
+        with self.assertRaises(CronError):
+            prev_before("0 12 * * *", dt(2026, 1, 1), fold="bogus")
+
+
+class DstPrevAndOracleTests(unittest.TestCase):
+    """Prev across DST + instant-scanning oracle (gap=skip, fold=both:
+    the occurrence set is exactly the instants whose wall time matches)."""
+
+    def oracle_instant(self, expr, t, direction, limit_minutes=60 * 24 * 10):
+        cur = t.astimezone(UTC).replace(second=0, microsecond=0) \
+            + timedelta(minutes=direction)
+        for _ in range(limit_minutes):
+            if expr.matches_wall(cur.astimezone(t.tzinfo).replace(tzinfo=None)):
+                return cur
+            cur += timedelta(minutes=direction)
+        return None
+
+    def check(self, src, t, direction):
+        expr = parse(src)
+        expected = self.oracle_instant(expr, t, direction)
+        got = (next_after if direction > 0 else prev_before)(
+            expr, t, gap="skip", fold="both")
+        self.assertIsNotNone(expected, src)
+        self.assertEqual(got.astimezone(UTC), expected, src)
+
+    def test_dst_oracle_all_zones(self):
+        # America/New_York spring gap + fall fold, both directions.
+        self.check("30 1,2,3 * * *", dt(2026, 3, 7, 12, 0, tz=NY), +1)
+        self.check("30 1,2,3 * * *", dt(2026, 3, 9, 12, 0, tz=NY), -1)
+        self.check("30,46 1 * * *", dt(2026, 10, 31, 12, 0, tz=NY), +1)
+        self.check("30,46 1 * * *", dt(2026, 11, 2, 12, 0, tz=NY), -1)
+        # Inside the fold: t=01:45 first pass; next is 01:46 first pass,
+        # not 01:30 second pass. Prev from 01:45 second pass is 01:30 second.
+        inside0 = datetime(2026, 11, 1, 1, 45, tzinfo=NY, fold=0)
+        inside1 = datetime(2026, 11, 1, 1, 45, tzinfo=NY, fold=1)
+        self.check("30,46 1 * * *", inside0, +1)
+        self.check("30,46 1 * * *", inside1, -1)
+        # Europe/London gap (29 Mar) + fold (25 Oct).
+        self.check("30 0,1,2 * * *", dt(2026, 3, 28, 12, 0, tz=LONDON), +1)
+        self.check("30 0,1,2 * * *", dt(2026, 3, 30, 12, 0, tz=LONDON), -1)
+        self.check("30,46 1 * * *", dt(2026, 10, 24, 12, 0, tz=LONDON), +1)
+        self.check("30,46 1 * * *", dt(2026, 10, 26, 12, 0, tz=LONDON), -1)
+        # Australia/Lord_Howe 30-minute fold (5 Apr) + gap (4 Oct).
+        self.check("45 1 * * *", dt(2026, 4, 4, 12, 0, tz=LORD_HOWE), +1)
+        self.check("45 1 * * *", dt(2026, 4, 6, 12, 0, tz=LORD_HOWE), -1)
+        self.check("15 2 * * *", dt(2026, 10, 3, 12, 0, tz=LORD_HOWE), +1)
+        self.check("15 2 * * *", dt(2026, 10, 5, 12, 0, tz=LORD_HOWE), -1)
+        # Pacific/Apia skipped 30 Dec 2011 entirely.
+        self.check("0 0,12 * * *", dt(2011, 12, 29, 13, 0, tz=APIA), +1)
+        self.check("0 0,12 * * *", dt(2012, 1, 1, 0, 0, tz=APIA), -1)
+        # Asia/Makassar: no DST, offset always +08.
+        self.check("30 8 * * MON-FRI", dt(2026, 6, 5, 12, 0, tz=MAKASSAR), +1)
+        self.check("30 8 * * MON-FRI", dt(2026, 6, 8, 12, 0, tz=MAKASSAR), -1)
+
+    def test_prev_gap_and_fold_policies_named(self):
+        # NY gap: shifted occurrence is 03:00 EDT on 8 Mar 2026.
+        hit = prev_before("30 2 * * *", dt(2026, 3, 8, 4, 0, tz=NY))
+        self.assertEqual(hit.astimezone(UTC), dt(2026, 3, 8, 7, 0))
+        hit = prev_before("30 2 * * *", dt(2026, 3, 8, 3, 0, tz=NY))
+        self.assertEqual((hit.day, hit.hour, hit.minute), (7, 2, 30))
+        hit = prev_before("30 2 * * *", dt(2026, 3, 9, 12, 0, tz=NY), gap="skip")
+        self.assertEqual((hit.day, hit.hour), (9, 2))
+        # NY fold policies backwards differ by exactly one hour.
+        first = prev_before("30 1 * * *", dt(2026, 11, 2, tz=NY), fold="first")
+        second = prev_before("30 1 * * *", dt(2026, 11, 2, tz=NY), fold="second")
+        self.assertEqual(second.astimezone(UTC) - first.astimezone(UTC),
+                         timedelta(hours=1))
+        # London gap backwards: shifted to 02:00 BST on 29 Mar 2026.
+        hit = prev_before("30 1 * * *", dt(2026, 3, 29, 3, 0, tz=LONDON))
+        self.assertEqual(hit.astimezone(UTC), dt(2026, 3, 29, 1, 0))
+        # Lord Howe gap forwards: 02:15 on 4 Oct 2026 shifts to 02:30 +11.
+        hit = next_after("15 2 * * *", dt(2026, 10, 3, 12, 0, tz=LORD_HOWE))
+        self.assertEqual((hit.day, hit.hour, hit.minute), (4, 2, 30))
+        self.assertEqual(hit.utcoffset(), timedelta(hours=11))
+        # Apia shift-forward lands on the first valid instant: 31 Dec 00:00 +14.
+        hit = next_after("0 12 * * *", dt(2011, 12, 29, 13, 0, tz=APIA))
+        self.assertEqual(hit.astimezone(UTC), dt(2011, 12, 30, 10, 0))
+        self.assertEqual((hit.day, hit.hour), (31, 0))
+
+    def test_seeded_random_prev_differential(self):
+        rng = random.Random(1234)
+        for _ in range(40):
+            minute = rng.choice(["*", "*/11", str(rng.randrange(60)), "5,25,45"])
+            hour = rng.choice(["*", "*/6", str(rng.randrange(24)), "9-17"])
+            dom = rng.choice(["*", str(rng.randrange(1, 29)), "L", "LW", "15W"])
+            month = rng.choice(["*", str(rng.randrange(1, 13)), "JAN-JUN"])
+            dow = rng.choice(["*", "MON-FRI", str(rng.randrange(7)), "5L", "MON#2"])
+            src = f"{minute} {hour} {dom} {month} {dow}"
+            expr = parse(src)
+            t = dt(2026, rng.randrange(1, 13), rng.randrange(1, 28), rng.randrange(24))
+            expected = self.oracle_instant(expr, t, -1, limit_minutes=60 * 24 * 70)
+            got = prev_before(expr, t)
+            if expected is not None:
+                self.assertEqual(got.astimezone(UTC), expected, src)
+            if got is not None:
+                self.assertLess(got.astimezone(UTC), t.astimezone(UTC), src)
+                # next(prev(t)-1m) round-trips back to prev(t).
+                self.assertEqual(next_after(expr, got - timedelta(minutes=1)), got, src)
+
+
 if __name__ == "__main__":
     unittest.main()

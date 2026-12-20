@@ -19,6 +19,7 @@ Semantics (each covered by named tests):
 """
 from __future__ import annotations
 
+import bisect
 import calendar
 import re
 from dataclasses import dataclass, field
@@ -266,6 +267,31 @@ def parse(source) -> Expression:
 
 
 # ---- occurrence engine ----------------------------------------------------
+#
+# Field-jumping search: the candidate wall time jumps month -> day ->
+# hour -> minute to the next value each field allows, instead of stepping
+# minute by minute (dense "* * * * *" next_n(50) took ~4.8 s with the old
+# day-stepping engine; field-jumping makes it milliseconds). Day matching
+# (L/W/#, DOM/DOW OR) is evaluated per candidate date, at most 31 dates
+# per allowed month.
+#
+# Wall candidates are generated in wall-time order and mapped to instants
+# through the DST gap/fold policies. The earliest-instant mapping is
+# monotone non-decreasing in wall time (likewise latest-instant), so away
+# from a UTC-offset transition the first candidate mapping past t is the
+# answer. Within 48 h of a transition (fold/gap/skipped day) a wall time
+# before t can still map to an instant after t (second fold occurrence,
+# gap shift-forward), so the search starts 2 days back and keeps scanning
+# until candidate walls are 2 days past the best instant found; offsets
+# span at most -12..+14 h, so no later wall can then map earlier.
+
+
+def _validate_policies(gap, fold):
+    if gap not in ("shift-forward", "skip"):
+        raise CronError(f"unknown gap policy {gap!r}")
+    if fold not in ("first", "second", "both"):
+        raise CronError(f"unknown fold policy {fold!r}")
+
 
 def _wall_to_instants(wall: datetime, tz, gap: str, fold: str):
     """Map a naive wall time to 0..2 aware instants per DST policies."""
@@ -281,23 +307,18 @@ def _wall_to_instants(wall: datetime, tz, gap: str, fold: str):
             return cands[:1]
         if fold == "second":
             return cands[1:]
-        if fold == "both":
-            return cands
-        raise CronError(f"unknown fold policy {fold!r}")
+        return cands  # both (validated by caller)
     if len(cands) == 1:
         return cands
     # gap: wall does not exist
     if gap == "skip":
         return []
-    if gap != "shift-forward":
-        raise CronError(f"unknown gap policy {gap!r}")
     # Binary-search the UTC transition instant between the two fold guesses;
     # that instant's local time is the first valid wall time after the gap.
     lo = wall.replace(tzinfo=tz, fold=1).astimezone(timezone.utc)
     hi = wall.replace(tzinfo=tz, fold=0).astimezone(timezone.utc)
     if lo > hi:
         lo, hi = hi, lo
-    # invariant: local(lo) < wall <= local(hi) in wall terms around transition
     for _ in range(60):
         if (hi - lo) <= timedelta(seconds=1):
             break
@@ -307,97 +328,125 @@ def _wall_to_instants(wall: datetime, tz, gap: str, fold: str):
         else:
             hi = mid
     first_valid = hi.astimezone(tz).replace(second=0, microsecond=0)
-    # hi is within 1s after transition; round to the transition minute start
     cand = first_valid
     if cand.astimezone(timezone.utc) > hi + timedelta(minutes=1):
         cand = (hi.astimezone(tz) - timedelta(minutes=1)).replace(second=0, microsecond=0)
     return [cand]
 
 
-def _search(expr, t: datetime, direction: int, gap, fold):
-    """Yield occurrences strictly after (direction=+1) / before (-1) t, in order."""
+def _jump_month(cur, months, direction):
+    if direction > 0:
+        later = [m for m in months if m > cur.month]
+        if later:
+            return cur.replace(month=later[0], day=1, hour=0, minute=0)
+        return cur.replace(year=cur.year + 1, month=months[0], day=1, hour=0, minute=0)
+    earlier = [m for m in months if m < cur.month]
+    if earlier:
+        m = earlier[-1]
+        return cur.replace(month=m, day=calendar.monthrange(cur.year, m)[1],
+                           hour=23, minute=59)
+    m = months[-1]
+    return cur.replace(year=cur.year - 1, month=m,
+                       day=calendar.monthrange(cur.year - 1, m)[1],
+                       hour=23, minute=59)
+
+
+def _wall_candidates(expr, start, direction, limit):
+    """Yield matching naive wall times in order, jumping field by field."""
+    months, hours, minutes = sorted(expr.months), sorted(expr.hours), sorted(expr.minutes)
+    cur = start
+    while (cur <= limit) if direction > 0 else (cur >= limit):
+        try:
+            if cur.month not in expr.months:
+                cur = _jump_month(cur, months, direction)
+                continue
+            if not expr.day_match(cur.date()):
+                cur = ((cur + timedelta(days=1)).replace(hour=0, minute=0)
+                       if direction > 0 else
+                       (cur - timedelta(days=1)).replace(hour=23, minute=59))
+                continue
+            if cur.hour not in expr.hours:
+                if direction > 0:
+                    i = bisect.bisect_right(hours, cur.hour)
+                    cur = (cur.replace(hour=hours[i], minute=0) if i < len(hours)
+                           else (cur + timedelta(days=1)).replace(hour=0, minute=0))
+                else:
+                    i = bisect.bisect_left(hours, cur.hour) - 1
+                    cur = (cur.replace(hour=hours[i], minute=59) if i >= 0
+                           else (cur - timedelta(days=1)).replace(hour=23, minute=59))
+                continue
+            if cur.minute not in expr.minutes:
+                if direction > 0:
+                    i = bisect.bisect_right(minutes, cur.minute)
+                    cur = (cur.replace(minute=minutes[i]) if i < len(minutes)
+                           else (cur + timedelta(hours=1)).replace(minute=0))
+                else:
+                    i = bisect.bisect_left(minutes, cur.minute) - 1
+                    cur = (cur.replace(minute=minutes[i]) if i >= 0
+                           else (cur - timedelta(hours=1)).replace(minute=59))
+                continue
+        except (OverflowError, ValueError):
+            return  # ran off the representable calendar (year 1 / 9999)
+        yield cur
+        try:
+            cur += timedelta(minutes=direction)
+        except OverflowError:
+            return
+
+
+def _near_transition(tz, t_utc):
+    """True if the UTC offset changes within +-48 h of t (DST/skipped day)."""
+    offsets = {(t_utc + timedelta(hours=h)).astimezone(tz).utcoffset()
+               for h in range(-48, 49, 6)}
+    return len(offsets) > 1
+
+
+def _search(expr, t, direction, gap, fold):
+    _validate_policies(gap, fold)
     if t.tzinfo is None:
         raise CronError("reference time must be timezone-aware")
     tz = t.tzinfo
-    local = t.astimezone(tz)
-    start_date = local.date() - timedelta(days=2 if direction > 0 else -2)
-    times = sorted((h, m) for h in expr.hours for m in expr.minutes)
-    if direction < 0:
-        times = times[::-1]
-    seen = set()
-    for offset in range(BOUND_DAYS):
-        d = start_date + timedelta(days=direction * offset)
-        try:
-            if not expr.day_match(d):
+    t_utc = t.astimezone(timezone.utc)
+    wall = t.astimezone(tz).replace(tzinfo=None, second=0, microsecond=0)
+    near = _near_transition(tz, t_utc)
+    try:
+        start = wall + timedelta(days=-2 * direction) if near else wall
+        limit = start + timedelta(days=direction * BOUND_DAYS)
+    except OverflowError:
+        start, limit = wall, wall + timedelta(days=direction * 366)
+    best, best_utc, seen = None, None, set()
+    for cand in _wall_candidates(expr, start, direction, limit):
+        if best is not None and near:
+            best_wall = best.astimezone(tz).replace(tzinfo=None)
+            if direction > 0 and cand > best_wall + timedelta(days=2):
+                break
+            if direction < 0 and cand < best_wall - timedelta(days=2):
+                break
+        for inst in _wall_to_instants(cand, tz, gap, fold):
+            # Compare in UTC; same-tzinfo aware comparison ignores fold.
+            inst_utc = inst.astimezone(timezone.utc)
+            if inst_utc in seen:
                 continue
-        except (ValueError, OverflowError):
-            continue
-        day_instants = []
-        for h, m in times:
-            wall = datetime(d.year, d.month, d.day, h, m)
-            for inst in _wall_to_instants(wall, tz, gap, fold):
-                key = inst.astimezone(timezone.utc)
-                if key in seen:
-                    continue
-                seen.add(key)
-                # NOTE: compare in UTC; same-tzinfo aware comparison ignores fold.
-                if direction > 0 and inst.astimezone(timezone.utc) > t.astimezone(timezone.utc):
-                    day_instants.append(inst)
-                elif direction < 0 and inst.astimezone(timezone.utc) < t.astimezone(timezone.utc):
-                    day_instants.append(inst)
-        day_instants.sort(key=lambda a: a.astimezone(timezone.utc),
-                          reverse=(direction < 0))
-        # Only yield a day's instants once we are sure no earlier/later day
-        # can produce an instant inside this day's range: starting 2 days
-        # back/forward and yielding day by day is safe because wall dates
-        # map to instants within +-1 day, and day order is monotonic in UTC
-        # except for the +-1 day fringe handled by the 2-day head start:
-        # we therefore buffer: collect all, then sort. Bound is 6 years but
-        # callers stop at first yield, so instead yield when day is >2 days
-        # past t's date (forward) / <2 days before (backward).
-        yield from day_instants
+            seen.add(inst_utc)
+            if direction > 0 and inst_utc > t_utc and (best_utc is None or inst_utc < best_utc):
+                best, best_utc = inst, inst_utc
+            elif direction < 0 and inst_utc < t_utc and (best_utc is None or inst_utc > best_utc):
+                best, best_utc = inst, inst_utc
+        if best is not None and not near:
+            return best  # monotone wall->instant mapping: first hit wins
+    return best
 
 
 def next_after(expr, t, gap="shift-forward", fold="first"):
     if isinstance(expr, str):
         expr = parse(expr)
-    # Collect candidates from the first matching days and take the true min:
-    # _search yields day-ordered; the first yielded batch may contain an
-    # instant later than one from the next wall day only across a skipped
-    # day (Apia), where instants still order by wall date. To be exact we
-    # take min over first 3 days of yields.
-    best, days_seen = None, 0
-    last_date = None
-    for inst in _search(expr, t, +1, gap, fold):
-        if best is None or inst.astimezone(timezone.utc) < best.astimezone(timezone.utc):
-            best = inst
-        d = inst.astimezone(t.tzinfo).date()
-        if last_date is None:
-            last_date = d
-        elif d != last_date:
-            days_seen += 1
-            last_date = d
-            if days_seen >= 2:
-                break
-    return best
+    return _search(expr, t, +1, gap, fold)
 
 
 def prev_before(expr, t, gap="shift-forward", fold="first"):
     if isinstance(expr, str):
         expr = parse(expr)
-    best, days_seen, last_date = None, 0, None
-    for inst in _search(expr, t, -1, gap, fold):
-        if best is None or inst.astimezone(timezone.utc) > best.astimezone(timezone.utc):
-            best = inst
-        d = inst.astimezone(t.tzinfo).date()
-        if last_date is None:
-            last_date = d
-        elif d != last_date:
-            days_seen += 1
-            last_date = d
-            if days_seen >= 2:
-                break
-    return best
+    return _search(expr, t, -1, gap, fold)
 
 
 def next_n(expr, t, n, gap="shift-forward", fold="first"):
@@ -425,13 +474,16 @@ def intersect_next(a, b, t, gap="shift-forward", fold="first", max_steps=20000):
         wall = nxt.astimezone(t.tzinfo).replace(tzinfo=None)
         if eb.matches_wall(wall):
             return nxt
-        # jump cursor to just before eb's next occurrence if it is sooner
         other = next_after(eb, cursor, gap, fold)
         if other is None:
             return None
-        cursor = max(nxt, other) - timedelta(microseconds=1) if other > nxt else nxt
-        if cursor <= t and other > t:
-            cursor = other - timedelta(microseconds=1)
+        # Any common instant is >= max(nxt, other) in UTC (compare in UTC:
+        # same-tzinfo comparison ignores fold). Jump there, never backwards.
+        if other.astimezone(timezone.utc) > nxt.astimezone(timezone.utc):
+            jumped = other - timedelta(microseconds=1)
+            cursor = jumped if jumped.astimezone(timezone.utc) > cursor.astimezone(timezone.utc) else nxt
+        else:
+            cursor = nxt
     return None
 
 
