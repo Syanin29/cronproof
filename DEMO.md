@@ -1,4 +1,4 @@
-# CronProof demo (recorded terminal session, 19 Dec 2026)
+# CronProof demo (recorded terminal session, 20 Dec 2026)
 
 ```console
 $ python3 -m cronproof next "30 2 * * *" --tz America/New_York --from 2026-03-07T12:00:00
@@ -11,9 +11,9 @@ $ python3 -m cronproof next "61 * * * *"; echo exit=$?
 error: minute value 61 out of range 0-59 field 0 (minute) chars 0-2
 exit=2
 $ python3 -m unittest discover -s tests
-....................
+..........................
 ----------------------------------------------------------------------
-Ran 20 tests in ~11s
+Ran 26 tests
 
 OK
 ```

@@ -11,8 +11,9 @@ judge can run everything from a clean checkout with one command:
 python3 -m unittest discover -s tests -v
 ```
 
-20 tests, including a brute-force minute-scanning oracle that
-differentially checks the engine on seeded random expressions, hostile-input
+26 tests, including brute-force minute-scanning oracles that
+differentially check `next_after` and `prev_before` on seeded random
+expressions and across DST transitions in five time zones, hostile-input
 fuzzing (3,000 mutated strings must raise `CronError` or parse — never any
 other exception, never hang), and named DST/leap/month-end cases.
 
@@ -69,10 +70,14 @@ Library API: `parse`, `next_after`, `prev_before`, `next_n`,
 
 ## Design decisions
 
-- Day-stepping search over sorted hour/minute sets instead of minute
-  stepping: worst case is ~3,300 day checks, so impossible expressions
-  terminate in milliseconds while the test oracle still brute-forces
-  minute by minute independently.
+- Field-jumping search (month -> day -> hour -> minute) instead of minute
+  or day stepping: impossible expressions terminate in ~2 ms and dense
+  `next_n("* * * * *", 200)` takes ~11 ms (the earlier day-stepping engine
+  needed ~4.8 s for `next_n(50)`), while the test oracles still brute-force
+  minute by minute independently. Within 48 h of a UTC-offset transition
+  the search starts 2 days back and buffers 2 days past the best hit,
+  because a wall time before `t` can map to an instant after `t`
+  (second fold occurrence, gap shift-forward, Apia's skipped day).
 - All instant comparisons are done in UTC. Python compares aware datetimes
   with the same `tzinfo` by wall time, ignoring `fold` — the exact bug that
   makes naive DST-fold code return the wrong occurrence. A named test
