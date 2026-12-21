@@ -1,4 +1,6 @@
+import json
 import random
+import time
 import subprocess
 import sys
 import unittest
@@ -7,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, ".")
 from cronproof import (CronError, parse, next_after, prev_before, next_n,
-                       intersect_next, explain, proof_trace)
+                       intersect_next, intersect_n, explain, proof_trace)
 
 UTC = timezone.utc
 NY = ZoneInfo("America/New_York")
@@ -338,6 +340,156 @@ class DstPrevAndOracleTests(unittest.TestCase):
                 self.assertLess(got.astimezone(UTC), t.astimezone(UTC), src)
                 # next(prev(t)-1m) round-trips back to prev(t).
                 self.assertEqual(next_after(expr, got - timedelta(minutes=1)), got, src)
+
+
+class Day3ExplainIntersectCliFuzzTests(unittest.TestCase):
+    """Day 3: explain/proof, intersect, CLI hardening, hostile fuzz."""
+
+    def run_cli(self, *argv):
+        return subprocess.run([sys.executable, "-m", "cronproof", *argv],
+                              capture_output=True, text=True)
+
+    def test_explain_human_readable_specials_and_alias(self):
+        text = explain("0 0 13 * FRI")
+        self.assertIn("day-of-month: 13", text)
+        self.assertIn("day-of-week: Friday", text)
+        self.assertIn("OR", text)
+        text = explain("30 2 L-1 JAN-MAR MON#2")
+        self.assertIn("1 day(s) before the last day", text)
+        self.assertIn("January, February, March", text)
+        self.assertIn("2nd Monday", text)
+        self.assertIn("last Friday", explain("0 0 * * 5L"))
+        self.assertIn("nearest weekday to day 15", explain("0 0 15W * *"))
+        self.assertIn("every day", explain("@daily"))
+
+    def test_proof_trace_unrestricted_and_gap_occurrence(self):
+        trace = proof_trace("* * * * *", dt(2026, 1, 5, 12, 0))
+        self.assertTrue(trace["day-of-month"])   # unrestricted, not False
+        self.assertTrue(trace["day-of-week"])
+        self.assertFalse(trace["dom_restricted"])
+        self.assertTrue(trace["matches"] and trace["occurrence"])
+        # Gap shift-forward landing: 02:30 job firing 03:00 EDT 8 Mar 2026
+        # does not wall-match, but is an occurrence under the default policy.
+        landing = dt(2026, 3, 8, 3, 0, tz=NY)
+        trace = proof_trace("30 2 * * *", landing)
+        self.assertFalse(trace["matches"])
+        self.assertTrue(trace["occurrence"])
+        self.assertFalse(proof_trace("30 2 * * *", landing, gap="skip")["occurrence"])
+        # OR day rule: Friday the 2nd matches via DOW, 13th via DOM.
+        self.assertTrue(proof_trace("0 0 13 * FRI", dt(2026, 1, 2))["matches"])
+        self.assertTrue(proof_trace("0 0 13 * FRI", dt(2026, 1, 13))["matches"])
+        self.assertFalse(proof_trace("0 0 13 * FRI", dt(2026, 1, 14))["matches"])
+
+    def test_intersect_gap_shifted_and_fold_both(self):
+        # Both schedules shift 02:30 -> 03:00 EDT on Sun 8 Mar 2026; the
+        # common instant is that landing, not the following Sunday.
+        hit = intersect_next("30 2 * * *", "30 2 * * SUN", dt(2026, 3, 7, 12, 0, tz=NY))
+        self.assertEqual(hit.astimezone(UTC), dt(2026, 3, 8, 7, 0))
+        hits = intersect_n("30 1 * * *", "30 1 * * SUN",
+                           dt(2026, 10, 31, 12, 0, tz=NY), 2, fold="both")
+        self.assertEqual(hits[1].astimezone(UTC) - hits[0].astimezone(UTC),
+                         timedelta(hours=1))
+
+    def test_intersect_n_and_disjoint_returns_none_not_crash(self):
+        hits = intersect_n("0 9 * * MON-FRI", "0 9 1 * *", dt(2026, 1, 2), 3)
+        self.assertEqual(hits, [dt(2026, 4, 1, 9, 0), dt(2026, 5, 1, 9, 0),
+                                dt(2026, 6, 1, 9, 0)])
+        t0 = time.time()
+        self.assertIsNone(intersect_next("0 0 1 1 *", "0 0 2 1 *", dt(2026, 1, 1)))
+        self.assertIsNone(intersect_next("0 * * * *", "30 * * * *",
+                                         dt(2026, 1, 1), max_steps=200))
+        self.assertLess(time.time() - t0, 2.0)  # bounded, never hangs/crashes
+
+    def test_search_calendar_edges_no_overflow(self):
+        self.assertIsNone(next_after("0 0 1 1 *", dt(9999, 6, 1)))
+        self.assertEqual(prev_before("0 0 1 1 *", dt(1, 6, 1)), dt(1, 1, 1))
+        self.assertIsNone(prev_before("0 0 1 1 *", dt(1, 1, 1)))
+
+    def test_cli_all_commands_tz_count_json(self):
+        r = self.run_cli("prev", "0 12 * * *", "--count", "2",
+                         "--from", "2026-01-03T00:00:00", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["occurrences"],
+                         ["2026-01-02T12:00:00+00:00", "2026-01-01T12:00:00+00:00"])
+        r = self.run_cli("next", "30 8 * * *", "--tz", "Asia/Makassar",
+                         "--from", "2026-06-01T00:00:00", "--count", "2")
+        self.assertEqual(r.stdout.splitlines(),
+                         ["2026-06-01T08:30:00+08:00", "2026-06-02T08:30:00+08:00"])
+        r = self.run_cli("check", "0 0 13 * FRI", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(r.stdout)["valid"])
+        r = self.run_cli("explain", "0 0 13 * FRI",
+                         "--from", "2026-01-13T00:00:00", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(r.stdout)["proof"]["matches"])
+        r = self.run_cli("intersect", "0 9 * * MON-FRI", "0 9 1 * *",
+                         "--count", "2", "--from", "2026-01-02T00:00:00")
+        self.assertEqual(r.stdout.splitlines(),
+                         ["2026-04-01T09:00:00+00:00", "2026-05-01T09:00:00+00:00"])
+
+    def test_cli_usage_errors_exit2_never_silent(self):
+        cases = [
+            ("next", "0 12 * * *", "0 13 * * *"),          # extra expression
+            ("intersect", "0 12 * * *"),                   # missing second
+            ("next", "0 12 * * *", "--count", "0"),
+            ("next", "0 12 * * *", "--count", "-3"),
+            ("next", "0 12 * * *", "--count", "1001"),
+            ("check", "0 12 * * *", "--count", "2"),
+            ("next", "0 12 * * *", "--tz", "Nope/Zone"),
+            ("next", "0 12 * * *", "--from", "not-a-date"),
+            ("next", "61 * * * *", "--json"),
+        ]
+        for argv in cases:
+            r = self.run_cli(*argv)
+            self.assertEqual(r.returncode, 2, (argv, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, "", argv)
+
+    def test_hostile_fuzz_unicode_mutations_never_crashes(self):
+        rng = random.Random(20261221)
+        alphabet = ("0123456789*/,-LW#?@ ABCXYZabcxyz\x00\x1f\t\n"
+                    "é٥５𝕏~!%^&()_+=[]{}|;:'\"<>\\")
+        seeds = ["30 2 L-1 JAN-MAR MON#2", "*/15 9-17 * * MON-FRI",
+                 "0 0 29 2 *", "@daily", "0 0 15W * 5L"]
+        inputs = ["".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 60)))
+                  for _ in range(4000)]
+        for _ in range(2000):  # mutations of valid expressions
+            s = list(rng.choice(seeds))
+            for _ in range(rng.randrange(1, 4)):
+                if s:
+                    s[rng.randrange(len(s))] = rng.choice(alphabet)
+            inputs.append("".join(s))
+        t0 = time.time()
+        for s in inputs:
+            try:
+                e = parse(s)
+                nxt = next_after(e, dt(2026, 1, 1))
+                prv = prev_before(e, dt(2026, 1, 1))
+                explain(e)
+                proof_trace(e, dt(2026, 1, 1))
+                if nxt is not None:
+                    self.assertGreater(nxt, dt(2026, 1, 1))
+                if prv is not None:
+                    self.assertLess(prv, dt(2026, 1, 1))
+            except CronError:
+                pass  # the only allowed failure mode
+        self.assertLess(time.time() - t0, 20.0)  # never hangs
+
+    def test_readme_examples_verified(self):
+        cases = [
+            (("next", "30 2 * * *", "--tz", "America/New_York",
+              "--from", "2026-03-07T12:00:00"), "2026-03-08T03:00:00-04:00"),
+            (("next", "0 0 29 2 *", "--from", "2096-03-01T00:00:00"),
+             "2104-02-29T00:00:00+00:00"),
+            (("intersect", "0 9 * * MON-FRI", "0 9 1 * *",
+              "--from", "2026-01-02T00:00:00"), "2026-04-01T09:00:00+00:00"),
+        ]
+        for argv, expected in cases:
+            r = self.run_cli(*argv)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, expected), argv)
+        r = self.run_cli("explain", "0 0 13 * FRI", "--from", "2026-01-13T00:00:00")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("day-of-week: Friday", r.stdout)
+        self.assertIn("'matches': True", r.stdout)
 
 
 if __name__ == "__main__":

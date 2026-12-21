@@ -396,8 +396,12 @@ def _wall_candidates(expr, start, direction, limit):
 
 def _near_transition(tz, t_utc):
     """True if the UTC offset changes within +-48 h of t (DST/skipped day)."""
-    offsets = {(t_utc + timedelta(hours=h)).astimezone(tz).utcoffset()
-               for h in range(-48, 49, 6)}
+    offsets = set()
+    for h in range(-48, 49, 6):
+        try:
+            offsets.add((t_utc + timedelta(hours=h)).astimezone(tz).utcoffset())
+        except OverflowError:
+            pass  # year 1 / 9999 edge: unrepresentable probes don't count
     return len(offsets) > 1
 
 
@@ -409,11 +413,19 @@ def _search(expr, t, direction, gap, fold):
     t_utc = t.astimezone(timezone.utc)
     wall = t.astimezone(tz).replace(tzinfo=None, second=0, microsecond=0)
     near = _near_transition(tz, t_utc)
+    # Clamp to the representable calendar instead of overflowing near
+    # year 1 / 9999 (a disjoint intersect can walk the cursor that far).
+    lo_wall, hi_wall = datetime(1, 1, 1), datetime(9999, 12, 31, 23, 59)
     try:
         start = wall + timedelta(days=-2 * direction) if near else wall
+    except OverflowError:
+        start = wall
+    try:
         limit = start + timedelta(days=direction * BOUND_DAYS)
     except OverflowError:
-        start, limit = wall, wall + timedelta(days=direction * 366)
+        limit = hi_wall if direction > 0 else lo_wall
+    start = min(max(start, lo_wall), hi_wall)
+    limit = min(max(limit, lo_wall), hi_wall)
     best, best_utc, seen = None, None, set()
     for cand in _wall_candidates(expr, start, direction, limit):
         if best is not None and near:
@@ -462,17 +474,53 @@ def next_n(expr, t, n, gap="shift-forward", fold="first"):
     return out
 
 
+def _is_occurrence(expr, instant, gap, fold):
+    """True if instant is an occurrence of expr under the DST policies.
+
+    A wall-time match is enough except for a gap shift-forward landing
+    (e.g. 02:30 -> 03:00), whose wall time does not match the expression;
+    that case is settled by asking the engine itself.
+    """
+    wall = instant.replace(tzinfo=None)
+    if expr.matches_wall(wall):
+        return True
+    if gap != "shift-forward":
+        return False
+    try:
+        # Subtract in UTC: aware arithmetic is wall-based, so 03:00 EDT
+        # minus one minute would land at 02:59 EST (07:59Z), not 06:59Z.
+        before = (instant.astimezone(timezone.utc)
+                  - timedelta(minutes=1)).astimezone(instant.tzinfo)
+        probe = next_after(expr, before, gap, fold)
+    except OverflowError:
+        return False
+    return (probe is not None
+            and probe.astimezone(timezone.utc) == instant.astimezone(timezone.utc))
+
+
 def intersect_next(a, b, t, gap="shift-forward", fold="first", max_steps=20000):
-    """Next instant strictly after t where both expressions fire."""
+    """Next instant strictly after t where both expressions fire.
+
+    Returns None when either side has no occurrence in its search bound,
+    when the candidate passes the 40-year horizon (covers the 28-year
+    leap-day/weekday cycle), or when max_steps candidate jumps are
+    exhausted (disjoint schedules); None therefore means "none found
+    within the bound", not a proof that the schedules can never coincide.
+    """
     ea = parse(a) if isinstance(a, str) else a
     eb = parse(b) if isinstance(b, str) else b
+    try:
+        horizon = t.astimezone(timezone.utc) + timedelta(days=366 * 40)
+    except OverflowError:
+        horizon = None
     cursor = t
     for _ in range(max_steps):
         nxt = next_after(ea, cursor, gap, fold)
         if nxt is None:
             return None
-        wall = nxt.astimezone(t.tzinfo).replace(tzinfo=None)
-        if eb.matches_wall(wall):
+        if horizon is not None and nxt.astimezone(timezone.utc) > horizon:
+            return None
+        if _is_occurrence(eb, nxt, gap, fold):
             return nxt
         other = next_after(eb, cursor, gap, fold)
         if other is None:
@@ -480,45 +528,107 @@ def intersect_next(a, b, t, gap="shift-forward", fold="first", max_steps=20000):
         # Any common instant is >= max(nxt, other) in UTC (compare in UTC:
         # same-tzinfo comparison ignores fold). Jump there, never backwards.
         if other.astimezone(timezone.utc) > nxt.astimezone(timezone.utc):
-            jumped = other - timedelta(microseconds=1)
+            jumped = (other.astimezone(timezone.utc)
+                      - timedelta(microseconds=1)).astimezone(other.tzinfo)
             cursor = jumped if jumped.astimezone(timezone.utc) > cursor.astimezone(timezone.utc) else nxt
         else:
             cursor = nxt
     return None
 
 
+def intersect_n(a, b, t, n, gap="shift-forward", fold="first"):
+    """Up to n successive intersection instants strictly after t."""
+    if n < 0:
+        raise CronError("count must be >= 0")
+    out, cursor = [], t
+    while len(out) < n:
+        hit = intersect_next(a, b, cursor, gap, fold)
+        if hit is None:
+            break
+        out.append(hit)
+        cursor = hit
+    return out
+
+
 # ---- explain / proof -------------------------------------------------------
 
+_MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
+                "July", "August", "September", "October", "November", "December"]
+_DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
+              "Friday", "Saturday"]
+_ORDINALS = {1: "1st", 2: "2nd", 3: "3rd", 4: "4th", 5: "5th"}
+
+
+def _describe_values(values, lo, hi, every, names=None):
+    if len(values) == hi - lo + 1:
+        return every
+    items = [names[v] if names else str(v) for v in sorted(values)]
+    return ", ".join(items)
+
+
 def explain(expr) -> str:
+    """Human-readable reading of an expression, field by field."""
     if isinstance(expr, str):
         expr = parse(expr)
-    ft = expr.field_texts
+    dom_parts = []
+    if expr.dom:
+        dom_parts.append(_describe_values(expr.dom, 1, 31, "every day-of-month"))
+    for sp in expr.dom_special:
+        dom_parts.append({
+            "L": "last day of the month",
+            "LW": "last weekday of the month",
+        }.get(sp[0]) or (f"{sp[1]} day(s) before the last day of the month"
+                         if sp[0] == "L-"
+                         else f"nearest weekday to day {sp[1]}"))
+    dow_parts = []
+    if expr.dow:
+        dow_parts.append(_describe_values(expr.dow, 0, 6, "every day-of-week",
+                                          _DAY_NAMES))
+    for sp in expr.dow_special:
+        dow_parts.append(f"last {_DAY_NAMES[sp[1]]}" if sp[0] == "xL"
+                         else f"{_ORDINALS[sp[2]]} {_DAY_NAMES[sp[1]]}")
     parts = [
-        f"minute={ft[0]}", f"hour={ft[1]}",
-        f"day-of-month={ft[2]}", f"month={ft[3]}", f"day-of-week={ft[4]}",
+        "minute: " + _describe_values(expr.minutes, 0, 59, "every minute"),
+        "hour: " + _describe_values(expr.hours, 0, 23, "every hour"),
+        "day-of-month: " + (", ".join(dom_parts) if dom_parts else "any"),
+        "month: " + _describe_values(expr.months, 1, 12, "every month",
+                                     {i + 1: n for i, n in enumerate(_MONTH_NAMES)}),
+        "day-of-week: " + (", ".join(dow_parts) if dow_parts else "any"),
     ]
     if expr.dom_restricted and expr.dow_restricted:
-        parts.append("DOM/DOW: OR (both restricted, Vixie semantics)")
+        parts.append("day rule: OR (both day fields restricted, Vixie semantics)")
     elif expr.dom_restricted:
-        parts.append("DOM/DOW: day-of-month decides")
+        parts.append("day rule: day-of-month decides")
     elif expr.dow_restricted:
-        parts.append("DOM/DOW: day-of-week decides")
+        parts.append("day rule: day-of-week decides")
     else:
-        parts.append("DOM/DOW: every day")
+        parts.append("day rule: every day")
     return "; ".join(parts)
 
 
-def proof_trace(expr, when: datetime) -> dict:
-    """Per-field verdict for an aware datetime: why it does/doesn't match."""
+def proof_trace(expr, when: datetime, gap="shift-forward", fold="first") -> dict:
+    """Per-field verdict for an aware datetime: why it does/doesn't match.
+
+    An unrestricted day field reports True (it imposes no restriction).
+    "matches" is the wall-time verdict; "occurrence" additionally counts
+    a DST gap shift-forward landing (02:30 firing at 03:00), which does
+    not wall-match but is an occurrence under the default policy.
+    """
     if isinstance(expr, str):
         expr = parse(expr)
+    _validate_policies(gap, fold)
     wall = when.replace(tzinfo=None)
     return {
         "minute": wall.minute in expr.minutes,
         "hour": wall.hour in expr.hours,
         "month": wall.month in expr.months,
-        "day-of-month": expr._dom_match(wall.date()),
-        "day-of-week": expr._dow_match(wall.date()),
+        "day-of-month": (expr._dom_match(wall.date())
+                         if expr.dom_restricted else True),
+        "day-of-week": (expr._dow_match(wall.date())
+                        if expr.dow_restricted else True),
+        "dom_restricted": expr.dom_restricted,
+        "dow_restricted": expr.dow_restricted,
         "day": expr.day_match(wall.date()),
         "matches": expr.matches_wall(wall),
+        "occurrence": _is_occurrence(expr, when, gap, fold),
     }
